@@ -1,0 +1,14 @@
+{
+  "name": "My Custom Custom Codespace",
+  "build": {
+    "dockerfile": "Dockerfile"
+  },
+  // Optional: Install VS Code extensions automatically upon launch
+  "customizations": {
+    "vscode": {
+      "extensions": [
+        "dbaeumer.vscode-eslint"
+      ]
+    }
+  }
+}
