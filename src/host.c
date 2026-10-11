@@ -23,8 +23,24 @@ void init_host(Host* host, int id) {
     host->latest_timeout = malloc(sizeof(struct timeval));
     gettimeofday(host->latest_timeout, NULL);
 
-    // TODO: You should fill in this function as necessary to initialize variables
+    // One sequence counter per destination, all starting at 0
+    host->next_seq_num = calloc(glb_num_hosts, sizeof(uint8_t));
 
+    // LAR starts at 255, so the first frame allowed out is seq 0
+    host->last_ack_recv = calloc(glb_num_hosts, sizeof(uint8_t));
+    for (int i = 0; i < glb_num_hosts; i++) {
+        host->last_ack_recv[i] = MAX_SEQ_NUM;
+    }
+
+    // Receiver state for every possible sender
+    host->recv_states = calloc(glb_num_hosts, sizeof(RecvState));
+    for (int i = 0; i < glb_num_hosts; i++) {
+        host->recv_states[i].lfr = MAX_SEQ_NUM;   // 255, so the first expected frame is 0
+        host->recv_states[i].buffer = calloc(glb_sysconfig.window_size, sizeof(Frame*));
+        host->recv_states[i].msg = NULL;
+        host->recv_states[i].msg_len = 0;
+        host->recv_states[i].msg_cap = 0;
+    }
 
     // *********** PA1b ONLY ***********
     host->cc = calloc(glb_num_hosts, sizeof(CongestionControl));
