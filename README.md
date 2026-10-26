@@ -21,3 +21,13 @@ For each sender, the receiver keeps a RecvState holding lfr (the last frame rece
 ## Sequence Number Wraparound
 
 Sequence numbers are uint8_t and wrap from 255 to 0. Every window comparison uses the provided seq_num_diff helper instead of < or >, so the windows still work across the wrap. Buffered frames are found by searching for their seq_num rather than indexing with seq_num % window_size, which would collide during the wrap for window sizes that don't divide 256, such as 3, 5 and 7.
+
+## Congestion Control (PA1b)
+
+Each sender keeps a separate CongestionControl entry (cwnd, ssthresh, dup_acks, state) for every receiver in host->cc. init_host starts each one at cwnd = 1, ssthresh = window_size and state cc_SS. The sender may have at most Max_Window = min((int)cwnd, window_size) frames outstanding.
+
+handle_incoming_acks counts every valid ACK in num_acks_received and every duplicate in num_dup_acks_for_this_rtt. Both arrays go into the diagnostics CSV. A duplicate ACK is one equal to LAR while frames to that receiver are still in the window. When the third duplicate in a row arrives, the sender sets ssthresh to cwnd/2 (at least 2), sets cwnd to ssthresh + 3, enters cc_FRFT, and clears the timer of frame LAR+1 so that handle_outgoing_frames retransmits it later in the same round with a new timer. Each further duplicate during fast recovery adds 1 to cwnd. An ACK for new data frees the acknowledged frames and resets the duplicate count. If the sender was in fast recovery, cwnd drops to ssthresh and the state becomes cc_AIMD. Otherwise, in slow start with cwnd <= ssthresh, cwnd grows by 1 and the state changes to cc_AIMD once cwnd passes ssthresh. In AIMD, cwnd grows by 1/cwnd. A cumulative ACK covering several frames counts as one ACK.
+
+handle_timedout_frames checks whether any frame in the window has expired. If one has, it applies a single timeout event to that receiver: ssthresh = cwnd/2, cwnd = 1, state cc_SS and dup_acks = 0. It then sets every frame's timeout to NULL.
+
+handle_outgoing_frames computes Max_Window for the current receiver. It first resends frames whose timeout is NULL in sequence order starting from LAR+1, sending at most Max_Window of them, so after a timeout only the oldest frame goes out. It then moves new frames from the buffered queue into the window until the number outstanding reaches Max_Window. During fast recovery, the inflated cwnd lets new frames out as dup ACKs keep arriving. The helpers frames_outstanding_to and find_slot count a receiver's frames in the window and look up a frame by sequence number. The window slots are not kept in sequence order, so these lookups search the slots.

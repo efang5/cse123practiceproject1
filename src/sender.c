@@ -38,6 +38,30 @@ static Frame* copy_frame(Frame* frame) {
     return copy;
 }
 
+// Number of frames to `dst` currently in the send window.
+static int frames_outstanding_to(Host* host, int dst) {
+    int count = 0;
+    for (int i = 0; i < glb_sysconfig.window_size; i++) {
+        if (host->send_window[i].frame != NULL &&
+            host->send_window[i].frame->dst_id == dst) {
+            count++;
+        }
+    }
+    return count;
+}
+
+// Window slot holding the frame to `dst` with sequence number `seq`, or NULL.
+static struct send_window_slot* find_slot(Host* host, int dst, uint8_t seq) {
+    for (int i = 0; i < glb_sysconfig.window_size; i++) {
+        struct send_window_slot* slot = &host->send_window[i];
+        if (slot->frame != NULL && slot->frame->dst_id == dst &&
+            slot->frame->seq_num == seq) {
+            return slot;
+        }
+    }
+    return NULL;
+}
+
 // New timer = base + 100ms + offset.
 static struct timeval* make_timeout(struct timeval* base, long offset_usec) {
     struct timeval* t = malloc(sizeof(struct timeval));
@@ -96,10 +120,38 @@ void handle_incoming_acks(Host* host, struct timeval curr_timeval) {
         uint8_t ack_num = frame->seq_num;
         free(frame);
 
-        // Is this ACK new? It must be in LAR+1 .. LAR+SWS
+        CongestionControl* cc = &host->cc[from];
+        num_acks_received[from]++;            // every valid ACK, dup or not
+
         uint8_t lar = host->last_ack_recv[from];
         int advance = seq_num_diff(lar, ack_num);
-        // old or duplicate ACK, nothing new
+
+        // Duplicate ACK: acks nothing new while frames are still in flight
+        if (advance == 0 && frames_outstanding_to(host, from) > 0) {
+            num_dup_acks_for_this_rtt[from]++;
+            cc->dup_acks++;
+
+            if (cc->dup_acks == 3 && cc->state != cc_FRFT) {
+                // Fast retransmit + enter fast recovery
+                double half = cc->cwnd / 2.0;
+                cc->ssthresh = (half < 2.0) ? 2.0 : half;
+                cc->cwnd = cc->ssthresh + 3.0;
+                cc->state = cc_FRFT;
+
+                // Clearing the timer makes handle_outgoing_frames resend
+                // LAR+1 later in this same round (and give it a new timer)
+                struct send_window_slot* lost = find_slot(host, from, (uint8_t)(lar + 1));
+                if (lost != NULL && lost->timeout != NULL) {
+                    free(lost->timeout);
+                    lost->timeout = NULL;
+                }
+            } else if (cc->dup_acks > 3 && cc->state == cc_FRFT) {
+                cc->cwnd += 1.0;              // inflate for each extra dup ACK
+            }
+            continue;
+        }
+
+        // Stale or out-of-range ACK: ignore
         if (advance < 1 || advance > glb_sysconfig.window_size) {
             continue;
         }
@@ -116,6 +168,19 @@ void handle_incoming_acks(Host* host, struct timeval curr_timeval) {
             }
         }
         host->last_ack_recv[from] = ack_num;
+
+        // New data acked: update the congestion window
+        cc->dup_acks = 0;
+        if (cc->state == cc_FRFT) {
+            cc->cwnd = cc->ssthresh;          // deflate, leave fast recovery
+            cc->state = cc_AIMD;
+        } else if (cc->state == cc_SS && cc->cwnd <= cc->ssthresh) {
+            cc->cwnd += 1.0;                  // slow start
+            cc->state = (cc->cwnd > cc->ssthresh) ? cc_AIMD : cc_SS;
+        } else {
+            cc->cwnd += 1.0 / cc->cwnd;       // additive increase
+            cc->state = cc_AIMD;
+        }
     }
 
     // Put data frames back for the receiver
@@ -179,12 +244,33 @@ void handle_input_cmds(Host* host, struct timeval curr_timeval) {
 }
 
 void handle_timedout_frames(Host* host, struct timeval curr_timeval) {
-    // A frame whose timer has passed gets timeout = NULL;
-    // handle_outgoing_frames() will resend it.
+    // Did any frame's timer expire?
+    int timed_out = 0;
     for (int i = 0; i < glb_sysconfig.window_size; i++) {
         struct send_window_slot* slot = &host->send_window[i];
         if (slot->frame != NULL && slot->timeout != NULL &&
             timeval_usecdiff(&curr_timeval, slot->timeout) <= 0) {
+            timed_out = 1;
+            break;
+        }
+    }
+    if (!timed_out) {
+        return;
+    }
+
+    // Timeout: ssthresh = cwnd/2, cwnd = 1, back to slow start
+    int dst = window_dst(host);
+    CongestionControl* cc = &host->cc[dst];
+    cc->ssthresh = cc->cwnd / 2.0;
+    cc->cwnd = 1.0;
+    cc->state = cc_SS;
+    cc->dup_acks = 0;
+
+    // Clear every timer in the window; handle_outgoing_frames resends
+    // them (oldest first, limited by cwnd)
+    for (int i = 0; i < glb_sysconfig.window_size; i++) {
+        struct send_window_slot* slot = &host->send_window[i];
+        if (slot->frame != NULL && slot->timeout != NULL) {
             free(slot->timeout);
             slot->timeout = NULL;
         }
@@ -199,23 +285,48 @@ void handle_outgoing_frames(Host* host, struct timeval curr_timeval) {
         memcpy(&curr_timeval, host->latest_timeout, sizeof(struct timeval)); 
     }
 
-    // Resend every frame whose timer expired (timeout == NULL)
-    for (int i = 0; i < glb_sysconfig.window_size; i++) {
-        struct send_window_slot* slot = &host->send_window[i];
-        if (slot->frame != NULL && slot->timeout == NULL) {
-            ll_append_node(&host->outgoing_frames_head, copy_frame(slot->frame));
-            slot->timeout = make_timeout(&curr_timeval, additional_ts);
-            additional_ts += 10000;   // 10ms gap between frames
+    // Who this window is talking to (one receiver at a time)
+    int dst = window_dst(host);
+    if (dst == -1 && ll_get_length(host->buffered_outframes_head) > 0) {
+        dst = ((Frame*) ll_peek_node(host->buffered_outframes_head))->dst_id;
+    }
+
+    // Max_Window = min(cwnd, rwin)
+    int max_window = glb_sysconfig.window_size;
+    if (dst != -1 && (int) host->cc[dst].cwnd < max_window) {
+        max_window = (int) host->cc[dst].cwnd;
+    }
+    if (max_window < 1) {
+        max_window = 1;
+    }
+
+    // Resend frames whose timer was cleared, oldest first, at most max_window
+    int resent = 0;
+    if (dst != -1) {
+        uint8_t lar = host->last_ack_recv[dst];
+        for (int k = 1; k <= glb_sysconfig.window_size && resent < max_window; k++) {
+            struct send_window_slot* slot = find_slot(host, dst, (uint8_t)(lar + k));
+            if (slot != NULL && slot->timeout == NULL) {
+                ll_append_node(&host->outgoing_frames_head, copy_frame(slot->frame));
+                slot->timeout = make_timeout(&curr_timeval, additional_ts);
+                additional_ts += 10000;   // 10ms gap between frames
+                resent++;
+            }
         }
     }
 
-    // Move new frames into the window while there's room
+    // Move new frames into the window while there's room under max_window
     while (ll_get_length(host->buffered_outframes_head) > 0) {
         Frame* next = ll_peek_node(host->buffered_outframes_head);
 
         // Only one receiver at a time
         int cur_dst = window_dst(host);
         if (cur_dst != -1 && cur_dst != next->dst_id) {
+            break;
+        }
+
+        // Congestion window full
+        if (frames_outstanding_to(host, next->dst_id) >= max_window) {
             break;
         }
 
