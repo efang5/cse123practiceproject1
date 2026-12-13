@@ -2,64 +2,17 @@
 #include <assert.h>
 #include "switch.h"
 
-// Destination of the frames currently in the window, or -1 if it's empty.
-static int window_dst(Host* host) {
-    for (int i = 0; i < glb_sysconfig.window_size; i++) {
-        if (host->send_window[i].frame != NULL) {
-            return host->send_window[i].frame->dst_id;
-        }
-    }
-    return -1;
-}
-
-// Index of an empty window slot, or -1 if the window is full.
-static int free_window_slot(Host* host) {
-    for (int i = 0; i < glb_sysconfig.window_size; i++) {
-        if (host->send_window[i].frame == NULL) {
-            return i;
-        }
-    }
-    return -1;
-}
-
-// Free a slot's frame and timer and mark the slot empty.
-static void clear_window_slot(struct send_window_slot* slot) {
-    free(slot->frame);
-    free(slot->timeout);
-    slot->frame = NULL;
-    slot->timeout = NULL;
-}
-
-// Heap copy of a frame (the switch frees whatever we hand it).
-static Frame* copy_frame(Frame* frame) {
-    Frame* copy = malloc(sizeof(Frame));
-    assert(copy);
-    memcpy(copy, frame, sizeof(Frame));
-    return copy;
-}
-
-// New timer = base + 100ms + offset.
-static struct timeval* make_timeout(struct timeval* base, long offset_usec) {
-    struct timeval* t = malloc(sizeof(struct timeval));
-    assert(t);
-    memcpy(t, base, sizeof(struct timeval));
-    timeval_usecplus(t, TIMEOUT_INTERVAL_USEC + offset_usec);
-    return t;
-}
-
 struct timeval* host_get_next_expiring_timeval(Host* host) {
-    // Earliest pending timer in the window, or NULL if none
-    struct timeval* earliest = NULL;
-    for (int i = 0; i < glb_sysconfig.window_size; i++) {
-        struct send_window_slot* slot = &host->send_window[i];
-        if (slot->frame == NULL || slot->timeout == NULL) {
-            continue;
-        }
-        if (earliest == NULL || timeval_usecdiff(slot->timeout, earliest) > 0) {
-            earliest = slot->timeout;
-        }
-    }
-    return earliest;
+    // TODO: You should fill in this function so that it returns the 
+    // timeval when next timeout should occur
+    // 
+    // 1) Check your send_window for the timeouts of the frames. 
+    // 2) Return the timeout of a single frame. 
+
+    // Avoid compiler warning before parameter is used; remove when implemented
+    (void)host;
+
+    return NULL;
 }
 
 void handle_incoming_acks(Host* host, struct timeval curr_timeval) {
@@ -72,59 +25,14 @@ void handle_incoming_acks(Host* host, struct timeval curr_timeval) {
     uint8_t num_dup_acks_for_this_rtt[glb_num_hosts];     //PA1b
     memset(num_dup_acks_for_this_rtt, 0, glb_num_hosts); 
 
-    // Data frames that land here belong to the receiver; set them aside
-    LLnode* data_frames = NULL;
+    // TODO: Suggested steps for handling incoming ACKs
+    //    1) Dequeue the ACK frame from host->incoming_frames_head
+    //    2) Compute CRC of the ack frame to know whether it is corrupted
+    //    3) Check if the ack is valid i.e. within the window slot 
+    //    4) Implement logic as per sliding window protocol to track ACK for what frame is expected,
+    //       and what to do when ACK for expected frame is received
 
-    while (ll_get_length(host->incoming_frames_head) > 0) {
-        LLnode* node = ll_pop_node(&host->incoming_frames_head);
-        Frame* frame = node->value;
-        free(node);
-
-        // Drop corrupted frames
-        if (is_frame_corrupted(frame)) {
-            free(frame);
-            continue;
-        }
-
-        // Not an ACK? Leave it for the receiver
-        if (frame->frm_typ != FRAME_TYPE_ACK) {
-            ll_append_node(&data_frames, frame);
-            continue;
-        }
-
-        uint8_t from = frame->src_id;
-        uint8_t ack_num = frame->seq_num;
-        free(frame);
-
-        // Is this ACK new? It must be in LAR+1 .. LAR+SWS
-        uint8_t lar = host->last_ack_recv[from];
-        int advance = seq_num_diff(lar, ack_num);
-        // old or duplicate ACK, nothing new
-        if (advance < 1 || advance > glb_sysconfig.window_size) {
-            continue;
-        }
-
-        // Cumulative: free every frame to `from` with seq in LAR+1 .. ack_num
-        for (int i = 0; i < glb_sysconfig.window_size; i++) {
-            struct send_window_slot* slot = &host->send_window[i];
-            if (slot->frame == NULL || slot->frame->dst_id != from) {
-                continue;
-            }
-            int d = seq_num_diff(lar, slot->frame->seq_num);
-            if (d >= 1 && d <= advance) {
-                clear_window_slot(slot);
-            }
-        }
-        host->last_ack_recv[from] = ack_num;
-    }
-
-    // Put data frames back for the receiver
-    while (ll_get_length(data_frames) > 0) {
-        LLnode* node = ll_pop_node(&data_frames);
-        ll_append_node(&host->incoming_frames_head, node->value);
-        free(node);
-    }
-
+    // Avoid compiler warning before parameter is used; remove when implemented
     (void)curr_timeval;
 
     if (host->id == glb_sysconfig.host_send_cc_id) {
@@ -133,62 +41,57 @@ void handle_incoming_acks(Host* host, struct timeval curr_timeval) {
 }
 
 void handle_input_cmds(Host* host, struct timeval curr_timeval) {
-    // Turn every queued command into one or more frames
-    while (ll_get_length(host->input_cmdlist_head) > 0) {
-        // Take the next command off the queue
+    // TODO: Suggested steps for handling input cmd
+    //    1) Dequeue the Cmd from host->input_cmdlist_head
+    //    2) Implement fragmentation if the message length is larger than FRAME_PAYLOAD_SIZE
+    //    3) Set up the frame according to the protocol
+    //    4) Append each frame to host->buffered_outframes_head
+
+    int input_cmd_length = ll_get_length(host->input_cmdlist_head);
+
+    while (input_cmd_length > 0) {
+        // Pop a node off and update the input_cmd_length
         LLnode* ll_input_cmd_node = ll_pop_node(&host->input_cmdlist_head);
+        input_cmd_length = ll_get_length(host->input_cmdlist_head);
+
+        // Cast to Cmd type and free up the memory for the node
         Cmd* outgoing_cmd = (Cmd*) ll_input_cmd_node->value;
         free(ll_input_cmd_node);
+ 
+        int msg_length = strlen(outgoing_cmd->message) + 1; // +1 to account for null terminator 
+        if (msg_length > FRAME_PAYLOAD_SIZE) {
+            // Do something about messages that exceed the frame size
+            printf(
+                "<SEND_%d>: sending messages of length greater than %d is not "
+                "implemented\n",
+                host->id, MAX_FRAME_SIZE);
+        } else {
+            Frame* outgoing_frame = malloc(sizeof(Frame));
+            assert(outgoing_frame);
+            strcpy(outgoing_frame->data, outgoing_cmd->message);
+            outgoing_frame->src_id = outgoing_cmd->src_id;
+            outgoing_frame->dst_id = outgoing_cmd->dst_id;
+            // At this point, we don't need the outgoing_cmd
+            free(outgoing_cmd->message);
+            free(outgoing_cmd);
 
-        int msg_length = strlen(outgoing_cmd->message);
-        // how many bytes of the message have been framed so far
-        int offset = 0;
-
-        while (offset < msg_length) {
-            // This frame carries up to FRAME_PAYLOAD_SIZE bytes
-            int chunk = msg_length - offset;
-            if (chunk > FRAME_PAYLOAD_SIZE) {
-                chunk = FRAME_PAYLOAD_SIZE;
-            }
-
-            // calloc zeroes every byte, so unused data bytes are 0
-            Frame* frame = calloc(1, sizeof(Frame));
-            assert(frame);
-
-            frame->remaining_msg_bytes = msg_length - offset - chunk;
-            frame->dst_id = outgoing_cmd->dst_id;
-            frame->src_id = outgoing_cmd->src_id;
-            frame->seq_num = host->next_seq_num[outgoing_cmd->dst_id];
-            host->next_seq_num[outgoing_cmd->dst_id]++;   // wraps 255 -> 0
-            frame->frm_typ = FRAME_TYPE_DATA;
-            frame->data_len = chunk;
-            memcpy(frame->data, outgoing_cmd->message + offset, chunk);
-
-            // CRC goes in last, after every other field is set
-            set_frame_crc(frame);
-            
-            ll_append_node(&host->buffered_outframes_head, frame);
-            offset += chunk;
+            ll_append_node(&host->buffered_outframes_head, outgoing_frame);
         }
-
-        free(outgoing_cmd->message);
-        free(outgoing_cmd);
     }
 
+    // Avoid compiler warning before parameter is used; remove when implemented
     (void)curr_timeval;
 }
 
 void handle_timedout_frames(Host* host, struct timeval curr_timeval) {
-    // A frame whose timer has passed gets timeout = NULL;
-    // handle_outgoing_frames() will resend it.
-    for (int i = 0; i < glb_sysconfig.window_size; i++) {
-        struct send_window_slot* slot = &host->send_window[i];
-        if (slot->frame != NULL && slot->timeout != NULL &&
-            timeval_usecdiff(&curr_timeval, slot->timeout) <= 0) {
-            free(slot->timeout);
-            slot->timeout = NULL;
-        }
-    }
+
+    // TODO: Detect frames that have timed out
+    // Check your send_window for the frames that have timed out and set send_window[i]->timeout = NULL
+    // You will re-send the actual frames and set the timeout in handle_outgoing_frames()
+
+    // Avoid compiler warning before parameter is used; remove when implemented
+    (void)host;
+    (void)curr_timeval;
 }
 
 void handle_outgoing_frames(Host* host, struct timeval curr_timeval) {
@@ -199,49 +102,35 @@ void handle_outgoing_frames(Host* host, struct timeval curr_timeval) {
         memcpy(&curr_timeval, host->latest_timeout, sizeof(struct timeval)); 
     }
 
-    // Resend every frame whose timer expired (timeout == NULL)
+    //TODO: Send out the frames that have timed out(i.e. timeout = NULL)
     for (int i = 0; i < glb_sysconfig.window_size; i++) {
-        struct send_window_slot* slot = &host->send_window[i];
-        if (slot->frame != NULL && slot->timeout == NULL) {
-            ll_append_node(&host->outgoing_frames_head, copy_frame(slot->frame));
-            slot->timeout = make_timeout(&curr_timeval, additional_ts);
-            additional_ts += 10000;   // 10ms gap between frames
-        }
+
     }
 
-    // Move new frames into the window while there's room
-    while (ll_get_length(host->buffered_outframes_head) > 0) {
-        Frame* next = ll_peek_node(host->buffered_outframes_head);
+    //TODO: The code is incomplete and needs to be changed to have a correct behavior
+    //Suggested steps: 
+    //1) Within the for loop, check if the window is not full and there's space to send more frames 
+    //2) If there is, pop from the buffered_outframes_head queue and fill your send_window_slot data structure with appropriate fields. 
+    //3) Append the popped frame to the host->outgoing_frames_head
+    for (int i = 0; i < glb_sysconfig.window_size && ll_get_length(host->buffered_outframes_head) > 0; i++) {
+        if (host->send_window[i].frame == NULL) {
+            LLnode* ll_outframe_node = ll_pop_node(&host->buffered_outframes_head);
+            Frame* outgoing_frame = ll_outframe_node->value; 
 
-        // Only one receiver at a time
-        int cur_dst = window_dst(host);
-        if (cur_dst != -1 && cur_dst != next->dst_id) {
-            break;
+            ll_append_node(&host->outgoing_frames_head, outgoing_frame); 
+            
+            //Set a timeout for this frame
+            //NOTE: Each dataframe(not ack frame) that is appended to the 
+            //host->outgoing_frames_head has to have a 10ms offset from 
+            //the previous frame to enable selective retransmission mechanism. 
+            //Already implemented below
+            struct timeval* next_timeout = malloc(sizeof(struct timeval));
+            memcpy(next_timeout, &curr_timeval, sizeof(struct timeval)); 
+            timeval_usecplus(next_timeout, TIMEOUT_INTERVAL_USEC + additional_ts);
+            additional_ts += 10000; //ADD ADDITIONAL 10ms
+
+            free(ll_outframe_node);
         }
-
-        // Its seq must be within LAR+1 .. LAR+SWS
-        int ahead = seq_num_diff(host->last_ack_recv[next->dst_id], next->seq_num);
-        if (ahead < 1 || ahead > glb_sysconfig.window_size) {
-            break;
-        }
-
-        // Need an empty slot
-        int idx = free_window_slot(host);
-        if (idx == -1) {
-            break;
-        }
-
-        // Take it off the queue; the window keeps the original
-        LLnode* node = ll_pop_node(&host->buffered_outframes_head);
-        Frame* frame = node->value;
-        free(node);
-
-        host->send_window[idx].frame = frame;
-        host->send_window[idx].timeout = make_timeout(&curr_timeval, additional_ts);
-        additional_ts += 10000;   // 10ms gap between frames
-
-        // The network gets a copy
-        ll_append_node(&host->outgoing_frames_head, copy_frame(frame));
     }
 
     memcpy(host->latest_timeout, &curr_timeval, sizeof(struct timeval)); 

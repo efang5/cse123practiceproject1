@@ -199,24 +199,6 @@ uint8_t compute_crc8(char* char_buf){
     return remainder;
 }
 
-// Compute the CRC-8 of a frame and store it in the frame's last byte.
-void set_frame_crc(Frame* frame) {
-    frame->crc = 0;
-    char* buf = convert_frame_to_char(frame);
-    frame->crc = compute_crc8(buf);
-    free(buf);
-    buf = NULL;
-}
-
-// Returns 1 if the frame is corrupted, 0 if it is intact.
-int is_frame_corrupted(Frame* frame) {
-    char* buf = convert_frame_to_char(frame);
-    uint8_t remainder = compute_crc8(buf);
-    free(buf);
-    buf = NULL;
-    return remainder != 0;
-}
-
 int min(int a, int b) {
     if (a <= b) {
         return a;

@@ -38,8 +38,6 @@ int seq_num_diff(uint8_t, uint8_t);
 
 // CRC-8 Computation
 uint8_t compute_crc8(char* frameChar);
-void set_frame_crc(Frame* frame);
-int is_frame_corrupted(Frame* frame);
 
 int min(int, int); 
 double min_double(double, double); 
