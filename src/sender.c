@@ -187,8 +187,9 @@ void handle_outgoing_frames(Host* host, struct timeval curr_timeval) {
             Frame* copy = malloc(sizeof(Frame));
             memcpy(copy, slot->frame, sizeof(Frame));
             ll_append_node(&host->outgoing_frames_head, copy);
+            slot->timeout = malloc(sizeof(struct timeval));
             memcpy(slot->timeout, &curr_timeval, sizeof(struct timeval));
-            timeval_usecplus(slot->timeout, additional_ts);
+            timeval_usecplus(slot->timeout, TIMEOUT_INTERVAL_USEC + additional_ts);
 
             // keep 10 ms between calls 
             additional_ts += 10000;

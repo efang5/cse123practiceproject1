@@ -60,10 +60,11 @@ void handle_incoming_frames(Host* host) {
         int offset = seq_num_diff(rs->lfr, inframe->seq_num);
 
         // check if inside window and not buffered
-        if (offset >= 1 && offset <= glb_sysconfig.window_size && find_buffered(rs, inframe->seq_num) != -1){
+        if (offset >= 1 && offset <= glb_sysconfig.window_size && find_buffered(rs, inframe->seq_num) == -1){
             for (int i = 0; i < glb_sysconfig.window_size; i++){
                 if(rs->buffer[i] == NULL){
                     rs->buffer[i] = inframe;
+                    inframe = NULL;
                     break;
                 }
             }
@@ -72,7 +73,7 @@ void handle_incoming_frames(Host* host) {
             while((idx = find_buffered(rs, (rs->lfr + 1))) != -1){
                 Frame* next = rs->buffer[idx];
                 rs->buffer[idx] = NULL;
-                int needed = rs->msg_len + inframe->data_len + 1;
+                int needed = rs->msg_len + next->data_len + 1;
                 if(needed > rs-> msg_cap){
                     int new_cap = (rs->msg_cap == 0) ? 64 : rs->msg_cap;
                     while(new_cap < needed){
@@ -82,11 +83,11 @@ void handle_incoming_frames(Host* host) {
                     rs->msg_cap= new_cap;
                 }
 
-                memcpy(rs->msg + rs->msg_len, inframe->data, inframe->data_len);
-                rs->msg_len += inframe->data_len;
+                memcpy(rs->msg + rs->msg_len, next->data, next->data_len);
+                rs->msg_len += next->data_len;
                 rs->msg[rs->msg_len] = '\0';
 
-                if(inframe->remaining_msg_bytes == 0){
+                if(next->remaining_msg_bytes == 0){
                     printf("<RECV_%d>:[%s]\n", host->id, rs->msg);
                     rs->msg_len = 0;
                 }
