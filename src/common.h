@@ -96,7 +96,9 @@ typedef struct EgressPort_t Egress;
    you want. However, MAX_FRAME_SIZE is fixed (i.e. 64 bytes).
 */
 
-#define FRAME_PAYLOAD_SIZE 59
+#define FRAME_PAYLOAD_SIZE 56
+#define FRAME_TYPE_DATA 0
+#define FRAME_TYPE_ACK 1
 struct __attribute__((packed)) Frame_t {
     /* DO NOT CHANGE:
         1) remaining_msg_bytes
@@ -109,11 +111,25 @@ struct __attribute__((packed)) Frame_t {
     uint16_t remaining_msg_bytes; 
     uint8_t dst_id; 
     uint8_t src_id; 
-    uint8_t seq_num; 
+    uint8_t seq_num;
+    uint8_t frm_typ;
+    uint8_t data_len; 
 
-    char data[FRAME_PAYLOAD_SIZE]; 
+    char data[FRAME_PAYLOAD_SIZE];
+    
+    uint8_t crc;
 };
 typedef struct Frame_t Frame; 
+
+// What a receiver remembers about each sender
+struct RecvState_t {
+    uint8_t lfr;      // last frame received in order (also the ACK number we send)
+    Frame** buffer;   // reserved slots for frames that arrived early (NULL = empty)
+    char* msg;        // message being reassembled
+    int msg_len;      // bytes in msg so far
+    int msg_cap;      // bytes allocated for msg
+};
+typedef struct RecvState_t RecvState;
 
 // Struct that holds the timeout of the frame and the frame that was sent out
 struct send_window_slot {
@@ -157,6 +173,15 @@ struct Host_t {
 
     struct send_window_slot* send_window;
     struct timeval* latest_timeout; 
+    
+    // Receiver state, one entry per sender
+    RecvState* recv_states;
+
+    // Next sequence number to use for each destination host
+    uint8_t* next_seq_num;
+
+    // Last cumulative ACK received from each destination (LAR)
+    uint8_t* last_ack_rev;
 
     CongestionControl* cc; //PA1b ONLY
 };
