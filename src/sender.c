@@ -68,6 +68,39 @@ void handle_incoming_acks(Host* host, struct timeval curr_timeval) {
         // We only continue if this a valid new ACK
         uint8_t lar = host->last_ack_rev[from];
         int increase = seq_num_diff(lar, ack_num);
+        CongestionControl cc = host->cc[from];
+        num_acks_received[from]++;
+
+        if (increase == 0){
+            num_dup_acks_for_this_rtt[from]++;
+            cc.dup_acks++;
+            if(cc.dup_acks == 3 && cc.state != cc_FRFT){
+                cc.state = cc_FRFT;
+                if(cc.cwnd/2 >= 2){
+                    cc.ssthresh = cc.cwnd/2.0;
+                }
+                else{
+                    cc.ssthresh = 2.0;
+                }
+                cc.cwnd = cc.ssthresh + 3.0;
+
+                for(int i = 0; i < glb_sysconfig.window_size; i++){
+                    struct send_window_slot* slot = &host->send_window[i];
+                    if(slot->frame != NULL && slot->frame->dst_id != from && slot->frame->src_id == (lar + 1)){
+                        if(slot->timeout != NULL){
+                            free(slot->timeout);
+                            slot->timeout = NULL;
+                        }
+                    }
+                }
+            }
+            if(cc.dup_acks > 3 && cc.state == cc_FRFT){
+                cc.cwnd += 1.0;
+            }
+            continue;
+        }
+
+        // continue used to skip to next if ack num is not valid
         if(increase < 1 || increase > glb_sysconfig.window_size){
             continue;
         }
@@ -87,6 +120,17 @@ void handle_incoming_acks(Host* host, struct timeval curr_timeval) {
             }
         }
         host->last_ack_rev[from] = ack_num;
+        if(cc.state == cc_FRFT){
+            cc.cwnd = cc.ssthresh;
+            cc.state = cc_AIMD;
+        }
+        else if(cc.state == cc_SS && cc.cwnd <= cc.ssthresh){
+            cc.cwnd++;
+        }
+        else{
+            cc.state = cc_AIMD;
+            cc.cwnd += 1.0/cc.cwnd;
+        }
     }
 
     // Put the data back for handle_incoming_data() to process
@@ -160,16 +204,34 @@ void handle_timedout_frames(Host* host, struct timeval curr_timeval) {
     // Check your send_window for the frames that have timed out and set send_window[i]->timeout = NULL
     // You will re-send the actual frames and set the timeout in handle_outgoing_frames()
 
-    // A frame whose timer has passed gets timeout = NULL;
-    // handle_outgoing_frames() will resend it.
+    // checks if any timeout occurs
+    int timedout = 0;
+    struct send_window_slot* save;
     for (int i = 0; i < glb_sysconfig.window_size; i++) {
         struct send_window_slot* slot = &host->send_window[i];
-        if (slot->frame != NULL && slot->timeout != NULL &&
-            timeval_usecdiff(&curr_timeval, slot->timeout) <= 0) {
+        if (slot->frame != NULL && slot->timeout != NULL && timeval_usecdiff(&curr_timeval, slot->timeout) <= 0) {
+            save = slot;
+            timedout = 1;
+        }
+    }
+
+    if(!timedout){
+        return;
+    }
+
+    // since there was a timeout all of them need to be resent
+    for (int i = 0; i < glb_sysconfig.window_size; i++) {
+        struct send_window_slot* slot = &host->send_window[i];
+        if (slot->frame != NULL && slot->timeout != NULL) {
             free(slot->timeout);
             slot->timeout = NULL;
         }
     }
+    CongestionControl cc = host->cc[save->frame->dst_id];
+    cc.ssthresh = cc.cwnd/2.0;
+    cc.cwnd = 1.0;
+    cc.state = cc_SS;
+    cc.dup_acks = 0;
 }
 
 void handle_outgoing_frames(Host* host, struct timeval curr_timeval) {
@@ -180,9 +242,24 @@ void handle_outgoing_frames(Host* host, struct timeval curr_timeval) {
         memcpy(&curr_timeval, host->latest_timeout, sizeof(struct timeval)); 
     }
 
-    // Resend every frame whose timer expired(timeout = NULL)
-    for (int i = 0; i < glb_sysconfig.window_size; i++) {
-         struct send_window_slot* slot = &host->send_window[i];
+    int dst;
+    for(int i = 0; i < glb_sysconfig.window_size; i++){
+        struct send_window_slot* slot = &host->send_window[i];
+        if(slot->frame != NULL){
+            dst = slot->frame->dst_id;
+            break;
+        }
+    }
+    int max_window = glb_sysconfig.window_size;
+    max_window = min(max_window, host->cc[dst].cwnd);
+    if(max_window < 1){
+        max_window = 1;
+    }
+
+    int sent = 0;
+    // Resend every frame whose timer expired(timeout = NULL) as long as less than max_window have been resent
+    for (int i = 0; i < glb_sysconfig.window_size && sent < max_window; i++) {
+        struct send_window_slot* slot = &host->send_window[i];
         if (slot->frame != NULL && slot->timeout == NULL) {
             Frame* copy = malloc(sizeof(Frame));
             memcpy(copy, slot->frame, sizeof(Frame));
@@ -191,8 +268,9 @@ void handle_outgoing_frames(Host* host, struct timeval curr_timeval) {
             memcpy(slot->timeout, &curr_timeval, sizeof(struct timeval));
             timeval_usecplus(slot->timeout, TIMEOUT_INTERVAL_USEC + additional_ts);
 
-            // keep 10 ms between calls 
+            // keep 10 ms between calls to prevent them from colliding
             additional_ts += 10000;
+            sent++;
         }
     }
 
@@ -201,7 +279,7 @@ void handle_outgoing_frames(Host* host, struct timeval curr_timeval) {
     //1) Within the for loop, check if the window is not full and there's space to send more frames 
     //2) If there is, pop from the buffered_outframes_head queue and fill your send_window_slot data structure with appropriate fields. 
     //3) Append the popped frame to the host->outgoing_frames_head
-    for (int i = 0; i < glb_sysconfig.window_size && ll_get_length(host->buffered_outframes_head) > 0; i++) {
+    for (int i = 0; i < glb_sysconfig.window_size && ll_get_length(host->buffered_outframes_head) > 0 && sent < max_window; i++) {
         if (host->send_window[i].frame == NULL) {
             LLnode* ll_outframe_node = ll_pop_node(&host->buffered_outframes_head);
             Frame* outgoing_frame = ll_outframe_node->value; 
@@ -224,6 +302,7 @@ void handle_outgoing_frames(Host* host, struct timeval curr_timeval) {
             host->send_window[i].timeout = next_timeout;
 
             free(ll_outframe_node);
+            sent++;
         }
     }
 
